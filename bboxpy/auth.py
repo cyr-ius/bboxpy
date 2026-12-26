@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import logging
 import socket
+import ssl
 from typing import Any, cast
 
 from aiohttp import (
@@ -47,24 +48,50 @@ class BboxRequests:
         timeout: int | None = None,
         session: ClientSession | None = None,
         use_tls: bool = True,
-        verify_ssl: bool = True,
+        verify_ssl: bool | None = None,
         use_dns_cache: bool = True,
     ) -> None:
-        """Initialize."""
+        """Initialize.
 
-        conn = TCPConnector(
-            use_dns_cache=use_dns_cache, verify_ssl=verify_ssl, family=socket.AF_INET
-        )
+        verify_ssl: check the TLS certificate of the Bbox. By default, certificates are
+        verified, unless a session is provided: its own TLS settings then apply. An
+        explicit True or False always takes precedence over the settings of the session.
+        """
 
         self.password = password
-        # By default aiohttp drops cookies set by an IP address host, which breaks
-        # the authentication cookie when the Bbox is reached by its IP (ex: 192.168.1.254)
-        self._session = session or ClientSession(
-            connector=conn, cookie_jar=CookieJar(unsafe=True)
-        )
+        # TLS setting to enforce on each request, None to use the one of the session
+        self._request_verify_ssl: bool | None = None
+        self._ssl_context: ssl.SSLContext | None = None
+        if session is None:
+            conn = TCPConnector(
+                use_dns_cache=use_dns_cache,
+                verify_ssl=verify_ssl is not False,
+                family=socket.AF_INET,
+            )
+            # By default aiohttp drops cookies set by an IP address host, which breaks
+            # the authentication cookie when the Bbox is reached by its IP (ex: 192.168.1.254)
+            session = ClientSession(connector=conn, cookie_jar=CookieJar(unsafe=True))
+        elif use_tls:
+            self._request_verify_ssl = verify_ssl
+        self._session = session
         self._timeout = timeout or 120
         self._uri = f"http{'s' if use_tls else ''}://{hostname or 'mabbox.bytel.fr'}/{API_VERSION}"
-        self._verify_ssl = verify_ssl
+
+    def _reset_auth(self) -> None:
+        """Forget the authentication state and the token."""
+        self._authenticated = False
+        self._btoken = None
+
+    async def _async_get_request_ssl(self) -> ssl.SSLContext | bool:
+        """Return the TLS setting that overrides the one of the provided session."""
+        if not self._request_verify_ssl:
+            return False
+        # aiohttp ignores ssl=True when the connector of the session disables the
+        # verification: only an explicit context enforces it.
+        if self._ssl_context is None:
+            # Loading the certificates blocks: keep it out of the event loop
+            self._ssl_context = await asyncio.to_thread(ssl.create_default_context)
+        return self._ssl_context
 
     @retry(exceptions=TemporaryError, tries=TRIES, delay=DELAY, logger=_LOGGER)
     async def async_request(self, path: str, method: str = "get", **kwargs: Any) -> Any:
@@ -81,16 +108,23 @@ class BboxRequests:
                 else:
                     kwargs["params"] = {"btoken": token}
 
+            if self._request_verify_ssl is not None:
+                kwargs["ssl"] = await self._async_get_request_ssl()
+
             async with asyncio.timeout(self._timeout):
-                _LOGGER.debug("Request: %s (%s) - %s", url, method, kwargs.get("json"))
+                # Never log the bodies: they contain secrets (token, Wi-Fi passphrases)
+                _LOGGER.debug("Request: %s (%s)", url, method)
                 response = await self._session.request(method, url, **kwargs)
                 contents = (await response.read()).decode("utf8")
                 response.raise_for_status()
-        except (asyncio.CancelledError, TimeoutError) as error:
+        except TimeoutError as error:
             raise TimeoutExceededError(
                 "Timeout occurred while connecting to Bbox."
             ) from error
         except ClientResponseError as error:
+            if response is not None and response.status == 401:
+                # Session expired on the Bbox: authenticate again on the next request
+                self._reset_auth()
             if response and "application/json" in response.headers.get(
                 "Content-Type", ""
             ):
@@ -122,7 +156,9 @@ class BboxRequests:
             if "application/json" in response.headers.get("Content-Type", "")
             else contents
         )
-        _LOGGER.debug("Result (%s): %s", response.status, result)
+        _LOGGER.debug(
+            "Result: %s (%s) - %s characters", url, response.status, len(contents)
+        )
         return result
 
     async def async_auth(self) -> bool:

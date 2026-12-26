@@ -37,7 +37,10 @@ class Bbox(BboxRequests):
 
     async def async_logout(self) -> None:
         """Logout."""
-        await self.async_request("logout", "post")
+        try:
+            await self.async_request("logout", "post")
+        finally:
+            self._reset_auth()
 
     async def async_get_summary(self) -> Any:
         """Get Bbox state summary."""

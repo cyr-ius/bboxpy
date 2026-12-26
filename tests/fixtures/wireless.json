@@ -82,7 +82,7 @@
           }
         },
         "guest": {
-          "id": "Bbox-597BA49B-Invite",
+          "id": "Bbox-00000000-Invite",
           "enable": 0,
           "hidden": 0,
           "bssid": "00:00:00:00:00:48",
@@ -99,10 +99,10 @@
           }
         },
         "compatibility": {
-          "id": "Bbox-597BA49B-Legacy",
+          "id": "Bbox-00000000-Legacy",
           "enable": 0,
           "hidden": 0,
-          "bssid": "62:D4:53:BF:66:49",
+          "bssid": "00:00:00:00:00:49",
           "security": {
             "specialchar": 1,
             "isdefault": 1,
