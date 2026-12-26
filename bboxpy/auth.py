@@ -121,18 +121,22 @@ class BboxRequests:
             raise TimeoutExceededError(
                 "Timeout occurred while connecting to Bbox."
             ) from error
-        except ClientResponseError as error:
+        except ClientResponseError:
+            # "from None" below: the text of this exception holds the URL with the token
             if response is not None and response.status == 401:
                 # Session expired on the Bbox: authenticate again on the next request
                 self._reset_auth()
             if response and "application/json" in response.headers.get(
                 "Content-Type", ""
             ):
-                result = await response.json()
+                try:
+                    result = await response.json()
+                except ValueError:
+                    raise ServiceNotFoundError(response.status, contents) from None
                 if response.status in [401, 429, 403]:
                     raise AuthorizationError(
                         f"Authorization failed ({response.status})"
-                    ) from error
+                    ) from None
                 if (
                     response.status >= 400
                     and isinstance(result, dict)
@@ -141,11 +145,11 @@ class BboxRequests:
                 ):
                     for err in result["exception"].get("errors", []):
                         if err.get("reason") in TEMPORARY_ERROR_REASONS:
-                            raise TemporaryError(result) from error
-                raise ServiceNotFoundError(response.status, result) from error
+                            raise TemporaryError(result) from None
+                raise ServiceNotFoundError(response.status, result) from None
             raise ServiceNotFoundError(
                 response.status if response else "", contents
-            ) from error
+            ) from None
         except (ClientError, socket.gaierror) as error:
             raise HttpRequestError(
                 f"Error occurred while communicating with Bbox router. ({error})"

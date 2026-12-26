@@ -7,13 +7,16 @@ from datetime import UTC, datetime, timedelta
 import json
 import logging
 import ssl
+import traceback
 from unittest.mock import AsyncMock, patch
 
-from aiohttp import ClientSession, TCPConnector
+from aiohttp import ClientSession, TCPConnector, web
+from aiohttp.test_utils import TestServer
 import pytest
 
 from bboxpy import AuthorizationError, Bbox, ServiceNotFoundError, TimeoutExceededError
 from bboxpy.auth import BboxRequests
+from bboxpy.exceptions import BboxException
 
 from . import load_fixture, mock_error, mock_error_auth, mock_factory, mock_json
 
@@ -172,8 +175,6 @@ async def test_async_request_retry():
 @pytest.mark.asyncio
 async def test_session_keeps_cookie_for_ip_host() -> None:
     """Test the authentication cookie is kept when the host is an IP address."""
-    from aiohttp import web
-    from aiohttp.test_utils import TestServer
 
     async def login(_request: web.Request) -> web.Response:
         response = web.json_response({})
@@ -297,3 +298,46 @@ async def test_verify_ssl_with_provided_session(verify_ssl) -> None:
         assert kwargs["ssl"].check_hostname is True
     else:
         assert kwargs["ssl"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "content_type"),
+    [
+        (401, "{}", "application/json"),
+        (404, "{}", "application/json"),
+        (404, "not json", "application/json"),
+        (404, "not found", "text/plain"),
+        (
+            400,
+            '{"exception": {"errors": [{"reason": "Cannot extract request parameters"}]}}',
+            "application/json",
+        ),
+    ],
+)
+async def test_error_traceback_does_not_expose_token(
+    status, body, content_type
+) -> None:
+    """Test the token of the URL is not in the traceback of an HTTP error."""
+
+    async def fail(request: web.Request) -> web.Response:
+        assert request.query["btoken"] == "secret_btoken"
+        return web.Response(status=status, text=body, content_type=content_type)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/test_path", fail)
+
+    async with (
+        TestServer(app, host="127.0.0.1") as server,
+        Bbox(
+            password="password", hostname=f"127.0.0.1:{server.port}", use_tls=False
+        ) as bbox,
+    ):
+        with (
+            patch.object(bbox, "async_get_token", return_value="secret_btoken"),
+            patch("bboxpy.helpers.asyncio.sleep"),
+            pytest.raises(BboxException) as exc_info,
+        ):
+            await bbox.async_request("test_path")
+
+    assert "secret_btoken" not in "".join(traceback.format_exception(exc_info.value))
