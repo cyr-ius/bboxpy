@@ -44,7 +44,7 @@
       },
       "ssid": {
         "24": {
-          "id": "bBOX-STCO-4AC",
+          "id": "Bbox-00000000",
           "enable": 1,
           "hidden": 0,
           "bssid": "00:00:0:00:00:4B",
@@ -63,7 +63,7 @@
           }
         },
         "5": {
-          "id": "bBOX-STCO-4AC-5GHz",
+          "id": "Bbox-00000000-5GHz",
           "enable": 1,
           "hidden": 0,
           "bssid": "00:00:00:00:00:4D",
