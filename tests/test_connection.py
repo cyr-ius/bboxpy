@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 import json
+import logging
+import ssl
 from unittest.mock import AsyncMock, patch
 
+from aiohttp import ClientSession, TCPConnector
 import pytest
 
 from bboxpy import AuthorizationError, Bbox, ServiceNotFoundError, TimeoutExceededError
 from bboxpy.auth import BboxRequests
 
-from . import load_fixture, mock_error, mock_error_auth, mock_json
+from . import load_fixture, mock_error, mock_error_auth, mock_factory, mock_json
 
 TOKEN = {
     "token": "test_token",
@@ -193,3 +196,104 @@ async def test_session_keeps_cookie_for_ip_host() -> None:
             assert (await response.json())["cookie"] == "token"
         finally:
             await bbox.async_close()
+
+
+@pytest.mark.asyncio
+async def test_async_request_does_not_log_secrets(caplog) -> None:
+    """Test the bodies of requests and responses are never logged."""
+    caplog.set_level(logging.DEBUG, logger="bboxpy")
+    device = {"token": "secret_btoken", "expires": TOKEN["expires"]}
+    responses = [
+        mock_factory(resp_data={}).return_value,
+        mock_factory(resp_data=[{"device": device}]).return_value,
+        mock_factory(resp_data={"passphrase": "secret_wifi"}).return_value,
+    ]
+    with patch(
+        "aiohttp.ClientSession.request", new_callable=AsyncMock, side_effect=responses
+    ):
+        async with Bbox(password="secret_password") as bbox:
+            result = await bbox.async_request(
+                "wireless", "put", json={"key": "secret_json"}
+            )
+
+    assert result == {"passphrase": "secret_wifi"}
+    assert "api/v1/wireless" in caplog.text
+    assert "secret_" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [mock_json, mock_error])
+async def test_async_logout_resets_authentication(factory) -> None:
+    """Test the token is forgotten, even when the logout request fails."""
+    async with Bbox(password="password") as bbox:
+        bbox._authenticated = True
+        bbox._btoken = {
+            "token": "test_token",
+            "expires": datetime.now(UTC) + timedelta(hours=1),
+        }
+        with patch("aiohttp.ClientSession.request", new_callable=factory):
+            if factory is mock_error:
+                with pytest.raises(ServiceNotFoundError):
+                    await bbox.async_logout()
+            else:
+                await bbox.async_logout()
+
+        assert bbox._authenticated is False
+        assert bbox._btoken is None
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_resets_authentication() -> None:
+    """Test a 401 response triggers a new authentication on the next request."""
+    async with Bbox(password="password") as bbox:
+        bbox._authenticated = True
+        bbox._btoken = {
+            "token": "test_token",
+            "expires": datetime.now(UTC) + timedelta(hours=1),
+        }
+        with (
+            patch("aiohttp.ClientSession.request", new_callable=mock_error_auth),
+            pytest.raises(AuthorizationError),
+        ):
+            await bbox.async_request("test_path")
+
+        assert bbox._authenticated is False
+        assert bbox._btoken is None
+
+
+@pytest.mark.asyncio
+async def test_async_request_propagates_cancellation() -> None:
+    """Test the cancellation of a task is not converted to a timeout."""
+    started = asyncio.Event()
+
+    async def hang(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    async with Bbox(password="password") as bbox:
+        with patch("aiohttp.ClientSession.request", side_effect=hang):
+            task = asyncio.create_task(bbox.async_login())
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert task.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verify_ssl", [None, True, False])
+async def test_verify_ssl_with_provided_session(verify_ssl) -> None:
+    """Test an explicit verify_ssl overrides the TLS setting of the session."""
+    async with ClientSession(connector=TCPConnector(ssl=False)) as session:
+        bbox = Bbox(password="password", session=session, verify_ssl=verify_ssl)
+        with patch("aiohttp.ClientSession.request", new_callable=mock_json) as mock:
+            await bbox.async_login()
+
+    kwargs = mock.call_args.kwargs
+    if verify_ssl is None:
+        assert "ssl" not in kwargs
+    elif verify_ssl:
+        assert kwargs["ssl"].verify_mode is ssl.CERT_REQUIRED
+        assert kwargs["ssl"].check_hostname is True
+    else:
+        assert kwargs["ssl"] is False
